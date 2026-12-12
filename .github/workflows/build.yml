@@ -1,0 +1,196 @@
+name: Build Mod
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Generate Project Files
+        run: |
+          mkdir -p src/main/resources src/main/java/com/custom/sizeremote
+
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  maven { name = 'Fabric'; url = 'https://fabricmc.net' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'fabric-loom' version '1.6-SNAPSHOT'
+          }
+          version = '1.0.0'
+          group = 'com.custom.sizeremote'
+          repositories {
+              maven { url = 'https://modrinth.com' }
+          }
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.20.1'
+              mappings 'net.fabricmc:yarn:1.20.1+build.10:v2'
+              modImplementation 'net.fabricmc:fabric-loader:0.15.11'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.92.2+1.20.1'
+              modImplementation 'maven.modrinth:t5W7Jfwy:upq7HCkV'
+          }
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 17
+          }
+          EOF
+
+          cat << 'EOF' > src/main/resources/fabric.mod.json
+          {
+            "schemaVersion": 1,
+            "id": "sizeremote",
+            "version": "1.0.0",
+            "name": "Size Remote",
+            "environment": "*",
+            "entrypoints": {
+              "main": ["com.custom.sizeremote.SizeRemoteAll"]
+            },
+            "depends": {
+              "fabricloader": ">=0.15.0",
+              "minecraft": "~1.20.1",
+              "fabric-api": "*",
+              "pehkui": "*"
+            }
+          }
+          EOF
+
+          cat << 'EOF' > src/main/java/com/custom/sizeremote/SizeRemoteAll.java
+          package com.custom.sizeremote;
+
+          import net.fabricmc.api.EnvType;
+          import net.fabricmc.api.Environment;
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+          import net.fabricmc.fabric.api.item.v1.FabricItemSettings;
+          import net.fabricmc.fabric.api.itemgroup.v1.ItemGroupEvents;
+          import net.fabricmc.fabric.api.networking.v1.PacketByteBufs;
+          import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.widget.ButtonWidget;
+          import net.minecraft.client.gui.widget.TextFieldWidget;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.item.Item;
+          import net.minecraft.item.ItemGroups;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.network.PacketByteBuf;
+          import net.minecraft.registry.Registries;
+          import net.minecraft.registry.Registry;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.Identifier;
+          import net.minecraft.util.TypedActionResult;
+          import net.minecraft.util.math.MathHelper;
+          import net.minecraft.world.World;
+          import virtuoel.pehkui.api.ScaleTypes;
+
+          public class SizeRemoteAll implements ModInitializer {
+              public static final Identifier PACKET_ID = new Identifier("sizeremote", "set");
+              public static final Item REMOTE = new RemoteItem(new FabricItemSettings().maxCount(1));
+
+              @Override
+              public void onInitialize() {
+                  Registry.register(Registries.ITEM, new Identifier("sizeremote", "remote"), REMOTE);
+                  ItemGroupEvents.modifyEntriesEvent(ItemGroups.TOOLS).register(c -> c.add(REMOTE));
+
+                  ServerPlayNetworking.registerGlobalReceiver(PACKET_ID, (server, player, handler, buf, sender) -> {
+                      float scale = MathHelper.clamp(buf.readFloat(), 0.05f, 10.0f);
+                      server.execute(() -> {
+                          ScaleTypes.WIDTH.getScaleData(player).setTargetScale(scale);
+                          ScaleTypes.HEIGHT.getScaleData(player).setTargetScale(scale);
+                      });
+                  });
+              }
+
+              public static class RemoteItem extends Item {
+                  public RemoteItem(Settings settings) {
+                      super(settings);
+                  }
+
+                  @Override
+                  public TypedActionResult<ItemStack> use(World world, PlayerEntity user, Hand hand) {
+                      if (world.isClient) {
+                          openGui();
+                      }
+                      return TypedActionResult.success(user.getStackInHand(hand));
+                  }
+
+                  @Environment(EnvType.CLIENT)
+                  private void openGui() {
+                      MinecraftClient.getInstance().setScreen(new RemoteGui());
+                  }
+              }
+
+              @Environment(EnvType.CLIENT)
+              public static class RemoteGui extends Screen {
+                  private TextFieldWidget input;
+
+                  public RemoteGui() {
+                      super(Text.literal("Пульт"));
+                  }
+
+                  @Override
+                  protected void init() {
+                      int x = this.width / 2 - 75;
+                      int y = this.height / 2;
+
+                      this.input = new TextFieldWidget(this.textRenderer, x, y - 45, 150, 24, Text.literal(""));
+                      this.input.setText("0.1");
+                      this.addDrawableChild(this.input);
+
+                      this.addDrawableChild(ButtonWidget.builder(Text.literal("Применить"), b -> {
+                          try {
+                              float val = Float.parseFloat(this.input.getText().replace(",", "."));
+                              send(val);
+                              this.close();
+                          } catch (Exception ignored) {}
+                      }).dimensions(x, y - 12, 150, 24).build());
+
+                      this.addDrawableChild(ButtonWidget.builder(Text.literal("Обычный размер (1.0)"), b -> {
+                          send(1.0f);
+                          this.close();
+                      }).dimensions(x, y + 20, 150, 24).build());
+                  }
+
+                  private void send(float val) {
+                      PacketByteBuf buf = PacketByteBufs.create();
+                      buf.writeFloat(val);
+                      ClientPlayNetworking.send(PACKET_ID, buf);
+                  }
+
+                  @Override
+                  public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+                      this.renderBackground(context);
+                      context.drawCenteredTextWithShadow(this.textRenderer, "Размер (0.05 - 10.0):", this.width / 2, this.height / 2 - 62, 0xFFFFFF);
+                      super.render(context, mouseX, mouseY, delta);
+                  }
+
+                  @Override
+                  public boolean shouldPause() {
+                      return false;
+                  }
+              }
+          }
+          EOF
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - run: gradle build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pult-mod
+          path: build/libs/*.jar
+          
